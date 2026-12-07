@@ -28,14 +28,16 @@ import { mkdir, readFile, rename, stat, writeFile } from 'node:fs/promises';
 
 const STORE_FILE = join(homedir(), '.zcode', 'v2', 'zcode-expand.json');
 
-// 只管理 BigModel 家族；Z.ai 不落快照、不参与切换
+// 官方登录 provider（4.1.2 中国区统一为 zai_cn）。快照、探活、切换都按账号自身
+// provider 执行；PROVIDER 仅作为旧快照缺 provider 字段时的兼容默认值。
 const PROVIDER = 'bigmodel';
+const SUPPORTED_PROVIDERS = new Set(['bigmodel', 'zai', 'zai_cn']);
 const ACCOUNT_FORMAT_VERSION = 1;
 // 切换请求有效期：宿主只接受"刚发出"的请求。store 里的 zcAccountSwitch 会随
 // merge 回流到 settings，进而出现在后续任何一次 update 的合并输入里；没有这个
 // 时间窗 + 单调去重，一次无关的设置写入就可能把历史切换请求重复触发一遍。
 const SWITCH_REQUEST_TTL_MS = 2 * 60 * 1000;
-// 切换前只读探活：用快照 access_token 打官方 BigModel userinfo（getCustomerInfo）。
+// 切换前只读探活：用快照凭据打官方 userinfo（按账号自身 provider 走对应认证头与响应解析）。
 // 明确失效/错配则中止切换；超时与网络异常一律放行——不得把网络故障判成凭据失效。
 const PROBE_TIMEOUT_MS = 6000;
 // health 合法状态：ok 校验通过 / invalid 明确失效 / mismatch 归属不一致 / unknown 无法判定
@@ -95,7 +97,7 @@ function sanitizeAccount(raw) {
   const health = sanitizeHealth(raw.health);
   return {
     id: raw.id,
-    provider: typeof raw.provider === 'string' ? raw.provider : PROVIDER,
+    provider: resolveProvider(raw.provider, raw.id) || PROVIDER,
     displayName: typeof raw.displayName === 'string' ? raw.displayName : '',
     username: typeof raw.username === 'string' ? raw.username : '',
     avatarUrl: typeof raw.avatarUrl === 'string' ? raw.avatarUrl : '',
@@ -224,7 +226,9 @@ function mutateStore(mutator) {
 // ---------------------------------------------------------------------------
 
 /** 官方 user_info → 快照记录（id 用官方 profile.id，切换时按它定位） */
-function buildAccount({ tokenSet, profile }) {
+function buildAccount({ provider, tokenSet, profile }) {
+  const resolvedProvider = resolveProvider(provider, '');
+  if (!resolvedProvider) return null;
   const cleanProfile = isPlainObject(profile) ? jsonClone(profile) : null;
   if (!cleanProfile) return null;
   const userId = typeof cleanProfile.id === 'string' ? cleanProfile.id.trim() : '';
@@ -232,8 +236,8 @@ function buildAccount({ tokenSet, profile }) {
   const cleanTokens = sanitizeTokenSet(tokenSet);
   if (!cleanTokens) return null;
   return {
-    id: `${PROVIDER}:${userId}`,
-    provider: PROVIDER,
+    id: `${resolvedProvider}:${userId}`,
+    provider: resolvedProvider,
     displayName: typeof cleanProfile.displayName === 'string' ? cleanProfile.displayName : '',
     username: typeof cleanProfile.username === 'string' ? cleanProfile.username : '',
     avatarUrl: typeof cleanProfile.avatarUrl === 'string' ? cleanProfile.avatarUrl : '',
@@ -250,10 +254,15 @@ function buildAccount({ tokenSet, profile }) {
  */
 async function saveAccount({ provider, tokenSet, profile } = {}) {
   try {
-    if (provider !== PROVIDER) return false;
-    const account = buildAccount({ tokenSet, profile });
+    const resolvedProvider = resolveProvider(provider, '');
+    if (!resolvedProvider) {
+      // 官方新增 provider 时留一条可观测记录，避免再次出现“登录成功但快照消失”的无感失败
+      logInfo('快照跳过（不支持的登录 provider）：', String(provider));
+      return false;
+    }
+    const account = buildAccount({ provider: resolvedProvider, tokenSet, profile });
     if (!account) {
-      logError('快照跳过（资料或令牌不完整）', String(provider));
+      logError('快照跳过（资料或令牌不完整）', resolvedProvider);
       return false;
     }
     await mutateStore((store) => {
@@ -291,7 +300,21 @@ function oauthService() {
 // 切换前只读探活（口径见 doc/20261014-实施方案-账号切换前探活.md §3.2）
 // ---------------------------------------------------------------------------
 
-/** 快照 id 形如 `bigmodel:<user_id>`，取后缀与官方 userinfo 的 customerNumber 比对 */
+/** 账号记录/快照 id → 官方登录 provider；未知值返回空串 */
+function resolveProvider(provider, id) {
+  if (typeof provider === 'string' && SUPPORTED_PROVIDERS.has(provider)) return provider;
+  const rawId = typeof id === 'string' ? id : '';
+  const cut = rawId.indexOf(':');
+  const prefix = cut > 0 ? rawId.slice(0, cut) : '';
+  return SUPPORTED_PROVIDERS.has(prefix) ? prefix : '';
+}
+
+/** 旧快照缺 provider 字段时按 id 前缀回落，最后兜底 bigmodel */
+function accountProvider(account) {
+  return resolveProvider(account?.provider, account?.id) || PROVIDER;
+}
+
+/** 快照 id 形如 `<provider>:<user_id>`，取后缀与官方 userinfo 的账号标识比对 */
 function accountUserId(account) {
   const id = typeof account?.id === 'string' ? account.id : '';
   const cut = id.indexOf(':');
@@ -322,10 +345,14 @@ function withTimeout(promise, ms, label) {
 }
 
 /**
- * 用快照凭据做一次只读校验：非 2xx 的 401/403 或响应无 data → invalid；
- * data 账号 id 与快照不符 → mismatch；超时/网络异常/配置缺失 → unknown（放行）。
- * 刻意不走 adapter.fetchUserInfo：它把空 body 转成占位 profile，丢掉官方最关键的
- * 失效信号（Ww 对 BigModel 的 emptyBodyMeansInvalid 口径）。
+ * 用快照凭据做一次只读校验：非 2xx 的 401/403 或响应无账号资料 → invalid；
+ * 账号 id 与快照不符 → mismatch；超时/网络异常/配置缺失 → unknown（放行）。
+ * 不同 provider 的认证头与响应结构不同（对齐官方 adapter.fetchUserInfo）：
+ *   bigmodel：裸 accessToken，响应 data.customerNumber/id，空 body 即失效
+ *   zai：Bearer accessToken，响应 data ?? body，id=sub/id
+ *   zai_cn：Bearer zcodeJwtToken，响应 {code:0,data:{user:{user_id}}}
+ * 刻意不走 adapter.fetchUserInfo：BigModel 空 body 会被转成占位 profile，丢掉官方
+ * 最关键的失效信号（Ww 对 BigModel 的 emptyBodyMeansInvalid 口径）。
  */
 async function probeAccount(account) {
   const oauth = oauthService();
@@ -333,7 +360,8 @@ async function probeAccount(account) {
   if (!oauth || !adapters || typeof adapters.get !== 'function' || !oauth.apiClient) {
     return { state: 'unknown', reason: 'OAuth 服务尚未就绪' };
   }
-  const adapter = adapters.get(PROVIDER);
+  const provider = accountProvider(account);
+  const adapter = adapters.get(provider);
   if (!adapter || !adapter.config || typeof adapter.config.userinfoUrl !== 'string') {
     return { state: 'unknown', reason: '探活配置不可用（adapter 缺失）' };
   }
@@ -343,8 +371,18 @@ async function probeAccount(account) {
   if (typeof oauth.apiClient.request !== 'function') {
     return { state: 'unknown', reason: '网络客户端不可用' };
   }
-  const token = typeof account?.tokenSet?.accessToken === 'string' ? account.tokenSet.accessToken.trim() : '';
-  if (!token) return { state: 'invalid', reason: '快照缺少 access_token' };
+  const isZai = provider === 'zai';
+  const isZaiCn = provider === 'zai_cn';
+  const token = isZaiCn
+    ? typeof account?.tokenSet?.zcodeJwtToken === 'string'
+      ? account.tokenSet.zcodeJwtToken.trim()
+      : ''
+    : typeof account?.tokenSet?.accessToken === 'string'
+      ? account.tokenSet.accessToken.trim()
+      : '';
+  if (!token) {
+    return { state: 'invalid', reason: isZaiCn ? '快照缺少 zcodeJwtToken' : '快照缺少 access_token' };
+  }
 
   let res;
   try {
@@ -352,8 +390,11 @@ async function probeAccount(account) {
       oauth.apiClient.request(adapter.config.userinfoUrl, {
         method: 'GET',
         timeoutMs: PROBE_TIMEOUT_MS,
-        // BigModel 传裸 token（官方 fetchUserInfo 同款），不带 Bearer 前缀
-        headers: { Authorization: token, 'Content-Type': 'application/json' },
+        // BigModel 传裸 token；zai / zai_cn 走官方 Bearer 口径
+        headers: {
+          Authorization: isZai || isZaiCn ? `Bearer ${token}` : token,
+          'Content-Type': 'application/json',
+        },
       }),
       PROBE_TIMEOUT_MS + 500,
       '账号探活'
@@ -385,9 +426,29 @@ async function probeAccount(account) {
   } catch {
     body = null;
   }
-  const data = isPlainObject(body) && isPlainObject(body.data) ? body.data : null;
-  if (!data) return { state: 'invalid', reason: '服务端未返回账号资料（凭据可能已失效）' };
-  const returnedId = firstNonEmptyString(data.customerNumber, data.customer_number, data.id);
+  let returnedId = '';
+  if (isZaiCn) {
+    // 官方中国区 profile：{code:0,data:{user:{user_id,...}}}
+    if (
+      !isPlainObject(body) ||
+      body.code !== 0 ||
+      !isPlainObject(body.data) ||
+      !isPlainObject(body.data.user)
+    ) {
+      return { state: 'invalid', reason: '服务端未返回账号资料（凭据可能已失效）' };
+    }
+    returnedId = firstNonEmptyString(body.data.user.user_id);
+  } else if (isZai) {
+    // 官方 Z.ai profile：{data:{sub|id,...}} 或直接顶层对象
+    const data = isPlainObject(body) && isPlainObject(body.data) ? body.data : isPlainObject(body) ? body : null;
+    if (!data) return { state: 'invalid', reason: '服务端未返回账号资料（凭据可能已失效）' };
+    returnedId = firstNonEmptyString(data.sub, data.id);
+  } else {
+    // BigModel：空 body 即失效（官方 emptyBodyMeansInvalid 口径），不做顶层回退
+    const data = isPlainObject(body) && isPlainObject(body.data) ? body.data : null;
+    if (!data) return { state: 'invalid', reason: '服务端未返回账号资料（凭据可能已失效）' };
+    returnedId = firstNonEmptyString(data.customerNumber, data.customer_number, data.id);
+  }
   if (!returnedId) return { state: 'unknown', reason: '响应缺少账号标识' };
   const expected = accountUserId(account);
   if (expected && returnedId !== expected) {
@@ -446,11 +507,11 @@ function isFreshSwitchRequest(request) {
 /** 切换失败时把凭据恢复原状（含切换前 active 家族的凭据） */
 async function restoreCredentials(repo, backup) {
   try {
-    const { current, previous } = backup;
-    if (current.tokenSet) await repo.saveTokenSet(PROVIDER, current.tokenSet);
-    else await repo.clearProvider(PROVIDER);
-    if (current.profile) await repo.saveUserProfile(PROVIDER, current.profile);
-    else await repo.clearUserProfile(PROVIDER);
+    const { provider, current, previous } = backup;
+    if (current.tokenSet) await repo.saveTokenSet(provider, current.tokenSet);
+    else await repo.clearProvider(provider);
+    if (current.profile) await repo.saveUserProfile(provider, current.profile);
+    else await repo.clearUserProfile(provider);
     if (previous) {
       // 切换前 active 家族已被官方 logout 清空，按备份原样写回
       if (previous.tokenSet) await repo.saveTokenSet(previous.provider, previous.tokenSet);
@@ -465,9 +526,34 @@ async function restoreCredentials(repo, backup) {
 }
 
 /**
- * 用快照覆盖官方 BigModel 凭据并置为 active。
+ * 切换成功后补发官方登录完成事件。
+ *
+ * 官方 commitSession 是唯一的 "signed-in" 广播点；自有切换只走 logout
+ * （广播 signed-out），不补发会让认证态消费者停留在登出态——主进程会把
+ * 手机远控停掉并置为 auth-required，之后不会按新账号重新注册设备。
+ *
+ * 事件发射失败不影响已完成的凭据切换，只记日志；调用方需放在回滚
+ * try/catch 之外，避免监听器异常把已成功的切换回滚掉。
+ */
+function emitSignedIn(oauth) {
+  try {
+    const changes = oauth && oauth.sessionChanges;
+    if (!changes || typeof changes.fire !== 'function') {
+      logInfo('OAuth sessionChanges 不可用，跳过 signed-in 补发');
+      return false;
+    }
+    changes.fire('signed-in');
+    return true;
+  } catch (err) {
+    logError('补发 OAuth signed-in 事件失败', err?.message ?? err);
+    return false;
+  }
+}
+
+/**
+ * 用快照覆盖官方对应 provider 的凭据并置为 active。
  * 不复刻官方 persistOAuthSession 的 clearProvider(互斥家族)：切换前先经官方
- * logout(旧 active) 已清掉旧会话所属家族的凭据，BigModel↔BigModel 不涉及。
+ * logout(旧 active) 已清掉旧会话所属家族的凭据，同 provider 切换不涉及。
  * 也刻意不用 oauth.runSessionMutation 包裹整段——logout 内部自己会进同一个
  * 串行队列，外层再包一层会自锁；切换串行由本模块的 switchQueue 保证。
  */
@@ -475,15 +561,17 @@ async function applyAccount(account) {
   const oauth = oauthService();
   if (!oauth) throw new Error('OAuth 服务尚未就绪（__ZC_XP_OAUTH__ 缺失）');
   const repo = oauth.repo;
+  const provider = accountProvider(account);
 
   const previousActive = await repo.getActiveProvider();
   const backup = {
+    provider,
     current: {
-      tokenSet: await repo.loadTokenSet(PROVIDER),
-      profile: await repo.loadUserProfile(PROVIDER),
+      tokenSet: await repo.loadTokenSet(provider),
+      profile: await repo.loadUserProfile(provider),
     },
     previous:
-      previousActive && previousActive !== PROVIDER
+      previousActive && previousActive !== provider
         ? {
             provider: previousActive,
             tokenSet: await repo.loadTokenSet(previousActive),
@@ -496,15 +584,20 @@ async function applyAccount(account) {
     // 官方 logout：oauthSessionGeneration+1 → clearActiveSession → notifyProviderLogout
     // （顶掉旧会话；渲染层的登出态由收尾序列重建）
     await oauth.logout(previousActive ?? undefined);
-    await repo.saveTokenSet(PROVIDER, account.tokenSet);
-    await repo.saveUserProfile(PROVIDER, account.profile);
-    await repo.setActiveProvider(PROVIDER);
+    await repo.saveTokenSet(provider, account.tokenSet);
+    await repo.saveUserProfile(provider, account.profile);
+    await repo.setActiveProvider(provider);
     if (typeof oauth.cancelPending === 'function') await oauth.cancelPending();
-    return { previousActive };
   } catch (err) {
     await restoreCredentials(repo, backup);
     throw err;
   }
+
+  // 凭据已切换成功；补发官方登录完成事件（渲染层/主进程按新账号重建认证态，
+  // 手机远控会据此重新注册 relay 设备）。失败只记日志，不回滚已切换的凭据。
+  const emitted = emitSignedIn(oauth);
+  logInfo('账号切换完成，signed-in 事件' + (emitted ? '已补发' : '未补发'));
+  return { previousActive, provider };
 }
 
 async function runSwitch(request) {
@@ -530,7 +623,7 @@ async function runSwitch(request) {
     await applyAccount(account);
     await setAccountHealth(request.id, { state: 'ok', checkedAt: Date.now() });
     await setSwitchState({ id: request.id, state: 'done', issuedAt, finishedAt: Date.now() });
-    logInfo('已切换 BigModel 账号：', account.displayName || account.id);
+    logInfo('已切换账号：', account.displayName || account.id);
   } catch (err) {
     const message = err?.message ? String(err.message) : String(err);
     await setSwitchState({
@@ -540,7 +633,7 @@ async function runSwitch(request) {
       finishedAt: Date.now(),
       error: message,
     });
-    logError('切换 BigModel 账号失败', message);
+    logError('切换账号失败', message);
   }
 }
 
@@ -657,7 +750,7 @@ globalThis.__ZC_XP_STORE__ = {
     }
   },
 
-  /** persistOAuthSession 尾部挂钩：BigModel 登录成功后存快照 */
+  /** persistOAuthSession 尾部挂钩：OAuth 登录成功后存快照（按实际登录 provider） */
   saveAccount,
 
   /** 只读探活（手工验证/排查用）：不写 store、不碰官方凭据 */
