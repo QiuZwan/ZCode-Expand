@@ -1,0 +1,9 @@
+{
+  "appVersion": "4.2.0",
+  "buildCommitId": "f472766a",
+  "buildTime": "2026-12-07T08:31:33.756Z",
+  "electronBuilderVersion": "26.17.0",
+  "patchFormat": 1,
+  "createdAt": "2026-12-09",
+  "notes": "ZCode 4.2.0 补丁集（自 4.1.2 适配）。"
+}
